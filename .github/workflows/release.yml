@@ -120,6 +120,101 @@ jobs:
           $body >> $env:GITHUB_OUTPUT
           "__NOTES_EOF__" >> $env:GITHUB_OUTPUT
 
+      # macOS 打包会调用 icns 编码器生成 .app 图标，它只接受 8 位 PNG；
+      # 一旦图标被工具重新导出成 16 位 RGBA，就会报 "unsupported ColorType: Rgba16"。
+      # Windows(NSIS)/Linux(AppImage) 不经过该编码器，所以只有 macOS 两个 job 会挂。
+      # 这里在构建前把所有 PNG 图标统一降为 8 位（纯标准库实现，无需额外依赖），
+      # 兜住图标被误存成 16 位的情况；已是 8 位则原样跳过。
+      - name: Normalize PNG icons to 8-bit (macOS icns fix)
+        if: runner.os == 'macOS'
+        working-directory: demo
+        shell: bash
+        run: |
+          cat > /tmp/normalize_icons.py <<'PY'
+          import os, struct, sys, zlib
+          SIG = b"\x89PNG\r\n\x1a\n"
+
+          def chunk(tag, data):
+              return (struct.pack(">I", len(data)) + tag + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+          def paeth(a, b, c):
+              p = a + b - c
+              pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+              if pa <= pb and pa <= pc: return a
+              if pb <= pc: return b
+              return c
+
+          def normalize(path):
+              blob = open(path, "rb").read()
+              if not blob.startswith(SIG):
+                  return "skip (not png)"
+              pos = 8
+              ihdr = None
+              idat = bytearray()
+              tail = bytearray()
+              seen_idat = False
+              while pos + 8 <= len(blob):
+                  length = struct.unpack(">I", blob[pos:pos + 4])[0]
+                  tag = blob[pos + 4:pos + 8]
+                  data = blob[pos + 8:pos + 8 + length]
+                  pos += 12 + length
+                  if tag == b"IHDR":
+                      ihdr = data
+                  elif tag == b"IDAT":
+                      seen_idat = True
+                      idat += data
+                  elif seen_idat:
+                      tail += struct.pack(">I", length) + tag + data \
+                              + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              if ihdr is None:
+                  return "skip (no IHDR)"
+              width, height, depth, ctype, comp, filt, interlace = struct.unpack(">IIBBBBB", ihdr)
+              if depth != 16 or interlace != 0 or ctype not in (0, 2, 6):
+                  return "ok (already %d-bit, type %d)" % (depth, ctype)
+              channels = {0: 1, 2: 3, 6: 4}[ctype]
+              bpp16 = channels * 2
+              stride16 = width * bpp16
+              raw = zlib.decompress(bytes(idat))
+              recon = bytearray()
+              prev = bytearray(stride16)
+              idx = 0
+              for _ in range(height):
+                  ftype = raw[idx]; idx += 1
+                  line = bytearray(raw[idx:idx + stride16]); idx += stride16
+                  for i in range(stride16):
+                      a = line[i - bpp16] if i >= bpp16 else 0
+                      b = prev[i]
+                      c = prev[i - bpp16] if i >= bpp16 else 0
+                      if ftype == 1: pred = a
+                      elif ftype == 2: pred = b
+                      elif ftype == 3: pred = (a + b) // 2
+                      elif ftype == 4: pred = paeth(a, b, c)
+                      else: pred = 0
+                      line[i] = (line[i] + pred) & 0xFF
+                  recon += line
+                  prev = line
+              out = bytearray()
+              for i in range(0, len(recon), 2):
+                  out.append(recon[i])
+              stride8 = width * channels
+              filtered = bytearray()
+              for y in range(height):
+                  filtered.append(0)
+                  filtered += out[y * stride8:(y + 1) * stride8]
+              new_ihdr = struct.pack(">IIBBBBB", width, height, 8, ctype, comp, filt, interlace)
+              parts = [chunk(b"IHDR", new_ihdr),
+                       chunk(b"IDAT", zlib.compress(bytes(filtered), 9))]
+              open(path, "wb").write(SIG + b"".join(parts) + bytes(tail))
+              return "converted 16-bit -> 8-bit (type %d)" % ctype
+
+          print("PNG icon normalization:")
+          for name in sorted(os.listdir("src-tauri/icons")):
+              if name.lower().endswith(".png"):
+                  print("  %-16s %s" % (name, normalize("src-tauri/icons/" + name)))
+          PY
+          python3 /tmp/normalize_icons.py
+
       # tauri-action 会：① 在 projectPath 下执行 beforeBuildCommand(npm run build)
       # ② 打各平台的安装包（按 args 的 --bundles 覆盖）③ 上传到本次 tag 的 GitHub Release。
       #
